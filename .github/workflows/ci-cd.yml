@@ -1,0 +1,141 @@
+name: CI/CD - PagaJá One-Page na AWS EC2
+
+# Quando o pipeline roda:
+#  - a cada push na branch main (CI + CD)
+#  - em Pull Requests para a main (somente CI)
+#  - manualmente pela aba Actions (workflow_dispatch)
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  CONTAINER_NAME: pagaja-web
+
+jobs:
+  # ============================================================
+  # 1) CI — Integração Contínua: valida, constrói e testa
+  # ============================================================
+  ci:
+    name: "CI · Validar, construir e testar"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Validar HTML (htmlhint)
+        run: npx --yes htmlhint@1 "site/**/*.html"
+
+      - name: Validar Dockerfile (hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      - name: Build da imagem Docker
+        run: docker build -t pagaja-onepage:test .
+
+      - name: Teste do container (smoke test)
+        run: |
+          docker run -d --name teste -p 8080:80 -e INSTANCE_LABEL=ci-test pagaja-onepage:test
+          for i in $(seq 1 15); do curl -sf http://localhost:8080/health && break; sleep 1; done
+          curl -sf http://localhost:8080/health | grep -q OK
+          curl -sf http://localhost:8080/ | grep -q "PagaJá"
+          curl -sf http://localhost:8080/ | grep -q 'const INSTANCE_LABEL = "ci-test"'
+          echo "✅ Página respondeu, conteúdo e rótulo conferidos"
+          docker rm -f teste
+
+  # ============================================================
+  # 2) Entrega — publica a imagem versionada no GitHub Container Registry
+  # ============================================================
+  build-push:
+    name: "CD · Publicar imagem no GHCR"
+    needs: ci
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Definir nome da imagem
+        id: meta
+        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Login no GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build e push (tags latest + SHA do commit)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+
+  # ============================================================
+  # 3) Implantação Contínua — atualiza o container na instância EC2
+  # ============================================================
+  deploy:
+    name: "CD · Deploy na AWS EC2"
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment: producao
+    steps:
+      - name: Preparar chave SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy do container na EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ needs.build-push.outputs.image }}
+        run: |
+          SSH="ssh -i ~/.ssh/ec2.pem -o StrictHostKeyChecking=yes ${EC2_USER}@${EC2_HOST}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          LABEL="EC2-PagaJa-web-01 · v${SHORT_SHA}"
+
+          echo "$GHCR_TOKEN" | $SSH "docker login ghcr.io -u ${{ github.actor }} --password-stdin"
+
+          $SSH "set -e
+            docker pull ${IMAGE}:${GITHUB_SHA}
+            docker rm -f ${CONTAINER_NAME} 2>/dev/null || true
+            docker run -d --name ${CONTAINER_NAME} --restart unless-stopped \
+              -p 80:80 -e INSTANCE_LABEL='${LABEL}' ${IMAGE}:${GITHUB_SHA}
+            docker image prune -af --filter 'until=24h' || true
+            docker logout ghcr.io
+            docker ps --filter name=${CONTAINER_NAME}"
+
+      - name: Verificação pós-deploy (health check público)
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          for i in $(seq 1 20); do
+            if curl -sf "http://${EC2_HOST}/health"; then
+              curl -sf "http://${EC2_HOST}/" | grep -o 'const INSTANCE_LABEL = "[^"]*"'
+              echo "✅ Deploy concluído: http://${EC2_HOST}"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "❌ A página não respondeu após o deploy" && exit 1
